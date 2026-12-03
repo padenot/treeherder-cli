@@ -320,7 +320,7 @@ pub fn jobs_needing_group_evidence(
     let mut first_failure: HashMap<(&str, &str), u64> = HashMap::new();
     for (key, first) in first_failure_by_key {
         first_failure
-            .entry((&key.job_type_name, &key.platform))
+            .entry((unchunked(&key.job_type_name), &key.platform))
             .and_modify(|cutoff| *cutoff = (*cutoff).max(first))
             .or_insert(first);
     }
@@ -333,7 +333,7 @@ pub fn jobs_needing_group_evidence(
             let observed = &observed;
             push_jobs.jobs.iter().filter(move |job| {
                 first_failure
-                    .get(&(job.job_type_name.as_str(), job.platform.as_str()))
+                    .get(&(unchunked(&job.job_type_name), job.platform.as_str()))
                     .is_some_and(|first| push_jobs.push.id < *first)
                     && job.state == "completed"
                     && (job.result == "success" || is_failure_result(&job.result))
@@ -355,10 +355,14 @@ fn classify_push_for_key(
         return push_observation(push, FailureState::NotRun, None);
     };
 
+    let same_job_type = |job_type_name: &str| match test_evidence {
+        Some(_) => unchunked(job_type_name) == unchunked(&key.job_type_name),
+        None => job_type_name == key.job_type_name,
+    };
     let matching_jobs: Vec<_> = push_jobs
         .jobs
         .iter()
-        .filter(|job| job.job_type_name == key.job_type_name && job.platform == key.platform)
+        .filter(|job| same_job_type(&job.job_type_name) && job.platform == key.platform)
         .collect();
 
     if matching_jobs.is_empty() {
@@ -368,7 +372,15 @@ fn classify_push_for_key(
     for job in &matching_jobs {
         if failure_keys_by_job
             .get(&(push.id, job.id))
-            .is_some_and(|keys| keys.contains(key))
+            .is_some_and(|keys| {
+                keys.iter().any(|other| {
+                    same_job_type(&other.job_type_name)
+                        && other.platform == key.platform
+                        && other.test == key.test
+                        && other.subtest == key.subtest
+                        && other.signature == key.signature
+                })
+            })
         {
             return push_observation(push, FailureState::Fail, Some(job.id));
         }
@@ -441,6 +453,17 @@ fn classify_job_for_test(job: &Job, evidence: &TestEvidence) -> FailureState {
         FailureState::OtherFail
     } else {
         FailureState::Unknown
+    }
+}
+
+/// The job type without its chunk number: `...-browser-chrome-5` gives
+/// `...-browser-chrome`.
+fn unchunked(job_type_name: &str) -> &str {
+    match job_type_name.rsplit_once('-') {
+        Some((suite, chunk)) if !chunk.is_empty() && chunk.bytes().all(|b| b.is_ascii_digit()) => {
+            suite
+        }
+        _ => job_type_name,
     }
 }
 
@@ -971,6 +994,50 @@ mod tests {
             .last_pass
             .as_ref()
             .map(|p| p.id)
+    }
+
+    #[test]
+    fn another_chunk_that_ran_the_manifest_is_a_pass() {
+        let chunk4 = "test-linux2404-64/opt-xpcshell-4";
+        let chunk5 = "test-linux2404-64/opt-xpcshell-5";
+        let push_jobs = vec![
+            PushJobs {
+                push: scoped_push(10),
+                jobs: vec![scoped_job(1, chunk4, "success")],
+            },
+            PushJobs {
+                push: scoped_push(20),
+                jobs: vec![scoped_job(2, chunk5, "testfailed")],
+            },
+        ];
+        let observations = vec![JobObservation {
+            push: scoped_push(20),
+            job: scoped_job(2, chunk5, "testfailed"),
+            errors: vec![scoped_failure(Some(COMMON))],
+        }];
+        let needed = jobs_needing_group_evidence(&push_jobs, &observations, None);
+        assert_eq!(needed.iter().map(|job| job.id).collect::<Vec<_>>(), [1]);
+
+        let group_evidence = HashMap::from([(1, evidence(&[(COMMON, "OK")]))]);
+        let analysis =
+            analyze_range_suspects("autoland", &push_jobs, &observations, &group_evidence);
+        assert_eq!(scoped_last_pass(&analysis, chunk5), Some(10));
+    }
+
+    #[test]
+    fn unchunked_strips_only_a_chunk_number() {
+        assert_eq!(
+            unchunked("test-macosx/opt-mochitest-browser-chrome-5"),
+            "test-macosx/opt-mochitest-browser-chrome"
+        );
+        assert_eq!(
+            unchunked("test-linux/opt-mochitest-browser-chrome-swr"),
+            "test-linux/opt-mochitest-browser-chrome-swr"
+        );
+        assert_eq!(
+            unchunked("test-linux/opt-xpcshell"),
+            "test-linux/opt-xpcshell"
+        );
     }
 
     #[test]
